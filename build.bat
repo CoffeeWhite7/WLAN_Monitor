@@ -16,13 +16,13 @@ if errorlevel 1 (
   exit /b 1
 )
 
-cl /nologo /std:c++17 /EHsc /O2 /utf-8 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
+cl /nologo /std:c++20 /EHsc /O2 /utf-8 /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN ^
    src\WLAN_Monitor.cpp ^
    /Fo:out\x64\Release\ ^
    /Fe:out\x64\Release\WLAN_Monitor.exe ^
    /link /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" ^
    out\x64\Release\WLAN_Monitor.res ^
-   wlanapi.lib comctl32.lib shell32.lib user32.lib gdi32.lib
+   windowsapp.lib advapi32.lib wlanapi.lib comctl32.lib shell32.lib ole32.lib user32.lib gdi32.lib
 if errorlevel 1 (
   echo [ERROR] build failed
   exit /b 1

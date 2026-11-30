@@ -1,9 +1,9 @@
-// wifi-channel-tool.cpp
-// 校园网 5GHz 信道切换器 —— 用于把 STA 钉到非 DFS 的 5GHz BSSID，
-// 从而让 Windows 移动热点可以以 5GHz 频段启动（软 AP 不能落在 DFS 信道）。
+// WLAN_Monitor.cpp
+// 两个功能合一：
+//   1) 信道切换：把 STA 钉到非 DFS 的 5GHz BSSID，让软 AP 能用 5GHz（软 AP 不能落在 DFS 信道）
+//   2) 一键修复：热点起不来（ICS/SharedAccess 崩溃）时自动判定 + 三档在线修复 + 必要时重启
 //
-// 构建（MSVC）:
-//   cl /std:c++17 /EHsc /O2 /utf-8 wifi-channel-tool.cpp /link wlanapi.lib comctl32.lib shell32.lib user32.lib gdi32.lib
+// 构建：见 build.bat（C++20，MSVC；依赖 windowsapp.lib 做 WinRT 供热点控制）
 //
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -12,11 +12,18 @@
 #include <commctrl.h>
 #include <wlanapi.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <string>
 #include <vector>
 #include <cstdio>
 #include <cwchar>
 
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Networking.Connectivity.h>
+#include <winrt/Windows.Networking.NetworkOperators.h>
+
+#pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "wlanapi.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -32,6 +39,11 @@
 #define MYIDC_AUTO     1005
 #define MYIDC_HOTSPOT  1006
 #define MYIDC_STATUS   1007
+#define MYIDC_HEAL     1008
+
+// 自定义消息：修复线程 → UI
+#define WM_APP_STATUS    (WM_APP + 1)
+#define WM_APP_HEALDONE  (WM_APP + 2)
 
 // ---------------- 全局状态 ----------------
 static HANDLE          g_hClient = nullptr;
@@ -40,6 +52,15 @@ static std::wstring    g_ifDesc;
 static DOT11_SSID      g_ssid     = {};
 static std::wstring    g_profile;
 static HWND            g_hInfo = nullptr, g_hList = nullptr, g_hStatus = nullptr;
+
+// 一键修复状态
+static HWND            g_hwndMain = nullptr;
+static HANDLE          g_healThread = nullptr;
+static CRITICAL_SECTION g_statusLock;
+static bool            g_statusLockReady = false;
+static std::wstring    g_pendingStatus;
+static volatile LONG   g_healResult = -1;      // 0=已修复 1=需重启 2=前置条件不满足
+static bool            g_healRunning = false;
 
 struct BssRow {
     std::wstring ssid;
@@ -447,6 +468,278 @@ static void AutoPickNonDfs()
     ConnectToBssid(g_rows[best]);
 }
 
+// =====================================================================
+// 一键修复：热点起不来（ICS 崩溃）的判定与修复
+//   1. 检查上游是否 DFS → 是则直接提示去切信道
+//   2. 试启动热点 8 秒，能稳住就算没问题
+//   3. 三档在线修复（重启 ICS 栈 / 重置适配器 / 重启 WinNAT+HNS），每档后复测
+//   4. 全失败 → 结论是需要重启，由界面提供「立即重启」并注册开机自检
+// =====================================================================
+namespace heal {
+
+constexpr int kDwellSec = 8;
+
+static std::wstring Stamp()
+{
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t b[64];
+    swprintf_s(b, L"%04d-%02d-%02d %02d:%02d:%02d",
+               st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+
+static std::wstring LogPath()
+{
+    std::wstring dir = L".";
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) {
+        dir = p;
+        CoTaskMemFree(p);
+    }
+    dir += L"\\WLAN_Monitor";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\heal.log";
+}
+
+// 写日志（UTF-8）+ 推送状态栏
+static void Log(const std::wstring& line)
+{
+    std::wstring full = L"[" + Stamp() + L"] " + line + L"\r\n";
+    HANDLE h = CreateFileW(LogPath().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, full.c_str(), (int)full.size(), nullptr, 0, nullptr, nullptr);
+        std::string u(n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, full.c_str(), (int)full.size(), &u[0], n, nullptr, nullptr);
+        DWORD written = 0;
+        WriteFile(h, u.data(), (DWORD)u.size(), &written, nullptr);
+        CloseHandle(h);
+    }
+    if (g_statusLockReady) {
+        EnterCriticalSection(&g_statusLock);
+        g_pendingStatus = line;
+        LeaveCriticalSection(&g_statusLock);
+    }
+    if (g_hwndMain) PostMessageW(g_hwndMain, WM_APP_STATUS, 0, 0);
+}
+
+static bool RunHidden(const wchar_t* cmdline, DWORD timeoutMs = 30000)
+{
+    STARTUPINFOW si{ sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = cmdline;
+    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    DWORD wr = WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD code = 1;
+    if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return wr == WAIT_OBJECT_0 && code == 0;
+}
+
+// op: SERVICE_CONTROL_STOP / SERVICE_CONTROL_CONTINUE
+static bool SvcOp(const wchar_t* name, DWORD op, DWORD* outPid = nullptr)
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    bool ok = false;
+    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP);
+    if (svc) {
+        if (outPid) {
+            SERVICE_STATUS_PROCESS ssp{};
+            DWORD need = 0;
+            if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof(ssp), &need))
+                *outPid = ssp.dwProcessId;
+        }
+        if (op == SERVICE_CONTROL_STOP) {
+            SERVICE_STATUS st{};
+            ok = ControlService(svc, SERVICE_CONTROL_STOP, &st) != FALSE;
+        } else {
+            ok = StartServiceW(svc, 0, nullptr) != FALSE;
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+// 近 N 小时里 ICS 崩溃留下的 WER 报告数量（目录名固定前缀）
+static int CountRecentIcsCrash(int hours)
+{
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER u; u.LowPart = now.dwLowDateTime; u.HighPart = now.dwHighDateTime;
+    u.QuadPart -= (ULONGLONG)hours * 3600ULL * 10000000ULL;
+
+    int n = 0;
+    WIN32_FIND_DATAW fd{};
+    HANDLE f = FindFirstFileW(L"C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportArchive\\AppCrash_svchost.exe_Shar*", &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        ULARGE_INTEGER ft; ft.LowPart = fd.ftLastWriteTime.dwLowDateTime; ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        if (ft.QuadPart >= u.QuadPart) ++n;
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return n;
+}
+
+struct Probe {
+    bool ok = false;
+    std::wstring detail;
+};
+
+// 真实启一次热点并观察是否稳住
+static Probe ProbeTethering()
+{
+    using namespace winrt::Windows::Networking::Connectivity;
+    using namespace winrt::Windows::Networking::NetworkOperators;
+    Probe r;
+    try {
+        auto prof = NetworkInformation::GetInternetConnectionProfile();
+        if (!prof) { r.detail = L"没有可用的上网连接"; return r; }
+        auto mgr = NetworkOperatorTetheringManager::CreateFromConnectionProfile(prof);
+        if (mgr.TetheringOperationalState() != TetheringOperationalState::Off) {
+            mgr.StopTetheringAsync().get();
+            Sleep(1500);
+        }
+        auto op = mgr.StartTetheringAsync().get();
+        Sleep(2000);
+        auto s1 = mgr.TetheringOperationalState();
+        Sleep(kDwellSec * 1000);
+        auto s2 = mgr.TetheringOperationalState();
+        wchar_t b[256];
+        swprintf_s(b, L"启动=%d  2s=%d  %ds=%d", (int)op.Status(), (int)s1, kDwellSec, (int)s2);
+        r.detail = b;
+        r.ok = (s2 == TetheringOperationalState::On);
+    } catch (winrt::hresult_error const& e) {
+        wchar_t b[512];
+        swprintf_s(b, L"调用异常 0x%08X：%s", (unsigned)e.code(), e.message().c_str());
+        r.detail = b;
+    } catch (...) {
+        r.detail = L"未知异常";
+    }
+    return r;
+}
+
+// 返回 0=已修复 1=需要重启 2=前置条件不满足
+static int Run()
+{
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+
+    Log(L"==== 开始诊断 ====");
+    int crashes = CountRecentIcsCrash(24);
+    { wchar_t b[128]; swprintf_s(b, L"近 24 小时 ICS 崩溃记录：%d 起", crashes); Log(b); }
+
+    if (!WlanInit()) { Log(L"WLAN 初始化失败"); return 2; }
+
+    DOT11_SSID ssid{}; BYTE bssid[6]{}; int ch = 0; ULONG freq = 0; LONG q = 0;
+    if (QueryCurrent(&ssid, bssid, &ch, &freq, &q)) {
+        wchar_t b[256];
+        swprintf_s(b, L"上游：%s · 信道 %d（%s）", SsidToText(ssid).c_str(), ch, BandName(freq));
+        Log(b);
+        if (IsDfsChannel(ch, freq)) {
+            Log(L"上游在 DFS 信道，5 GHz 热点必然起不来 —— 请先切到「热点」列为“可用”的行");
+            WlanUninit();
+            return 2;
+        }
+    }
+
+    Log(L"试启动热点…");
+    Probe p = ProbeTethering();
+    Log(L"结果：" + p.detail);
+    if (p.ok) { Log(L"热点正常，无需修复"); WlanUninit(); return 0; }
+
+    Log(L"— 第 1 档：重启 ICS 服务栈");
+    SvcOp(L"icssvc", SERVICE_CONTROL_STOP);
+    Sleep(1200);
+    DWORD pid = 0;
+    SvcOp(L"SharedAccess", SERVICE_CONTROL_STOP, &pid);
+    Sleep(1500);
+    if (pid) {
+        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if (h) { TerminateProcess(h, 1); CloseHandle(h); }
+        Sleep(1500);
+    }
+    SvcOp(L"SharedAccess", SERVICE_CONTROL_CONTINUE);
+    Sleep(1500);
+    SvcOp(L"icssvc", SERVICE_CONTROL_CONTINUE);
+    Sleep(2500);
+    p = ProbeTethering();
+    Log(L"复测：" + p.detail);
+    if (p.ok) { Log(L"第 1 档修复成功"); WlanUninit(); return 0; }
+
+    Log(L"— 第 2 档：重置无线适配器");
+    SvcOp(L"icssvc", SERVICE_CONTROL_STOP);
+    RunHidden(L"cmd /c netsh interface set interface name=\"WLAN\" admin=disabled");
+    Sleep(4000);
+    RunHidden(L"cmd /c netsh interface set interface name=\"WLAN\" admin=enabled");
+    Sleep(8000);
+    SvcOp(L"icssvc", SERVICE_CONTROL_CONTINUE);
+    Sleep(2500);
+    p = ProbeTethering();
+    Log(L"复测：" + p.detail);
+    if (p.ok) { Log(L"第 2 档修复成功"); WlanUninit(); return 0; }
+
+    Log(L"— 第 3 档：重启 WinNAT / HNS");
+    SvcOp(L"icssvc", SERVICE_CONTROL_STOP);
+    Sleep(1200);
+    SvcOp(L"winnat", SERVICE_CONTROL_STOP);
+    Sleep(2000);
+    SvcOp(L"winnat", SERVICE_CONTROL_CONTINUE);
+    Sleep(1500);
+    SvcOp(L"hns", SERVICE_CONTROL_STOP);
+    Sleep(2000);
+    SvcOp(L"hns", SERVICE_CONTROL_CONTINUE);
+    Sleep(1500);
+    SvcOp(L"icssvc", SERVICE_CONTROL_CONTINUE);
+    Sleep(2500);
+    p = ProbeTethering();
+    Log(L"复测：" + p.detail);
+    if (p.ok) { Log(L"第 3 档修复成功"); WlanUninit(); return 0; }
+
+    Log(L"三档在线修复均无效：状态损坏在内核层，需要重启系统");
+    WlanUninit();
+    return 1;
+}
+
+// 注册开机自检
+static void RegisterVerifyOnNextBoot()
+{
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --verify";
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(k, L"WLAN_Monitor_Verify", 0, REG_SZ,
+                       (const BYTE*)cmd.c_str(), (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+    }
+}
+
+static void RebootNow()
+{
+    RegisterVerifyOnNextBoot();
+    RunHidden(L"cmd /c shutdown /r /t 8 /c \"WLAN_Monitor：重启以修复移动热点\"", 8000);
+}
+
+// 开机自检（RunOnce 调用）
+static void RunVerify()
+{
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    Probe p = ProbeTethering();
+    Log(L"开机自检：" + p.detail);
+    std::wstring msg = L"移动热点" + std::wstring(p.ok ? L"已恢复正常。" : L"仍无法启动，请把日志发我：\n") +
+                       (p.ok ? L"" : LogPath());
+    MessageBoxW(nullptr, msg.c_str(), L"WLAN_Monitor 开机自检",
+                MB_OK | (p.ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+}
+
+} // namespace heal
+
 // ---------------- 列表自绘：DFS 行标灰 ----------------
 static LRESULT HandleCustomDraw(LPNMLVCUSTOMDRAW cd)
 {
@@ -501,6 +794,8 @@ static void CreateChildControls(HWND hwnd)
                     278, 388, 130, 30, hwnd, (HMENU)MYIDC_AUTO, hInst, nullptr);
     CreateWindowExW(0, L"BUTTON", L"热点设置", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                     416, 388, 110, 30, hwnd, (HMENU)MYIDC_HOTSPOT, hInst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"一键修复", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                    534, 388, 120, 30, hwnd, (HMENU)MYIDC_HEAL, hInst, nullptr);
 
     g_hStatus = CreateWindowExW(0, L"STATIC", L"正在扫描…", WS_CHILD | WS_VISIBLE | SS_LEFT,
                                 12, 428, 900, 32, hwnd, (HMENU)MYIDC_STATUS, hInst, nullptr);
@@ -513,10 +808,19 @@ static void CreateChildControls(HWND hwnd)
     }, 0);
 }
 
+static DWORD WINAPI HealThreadProc(LPVOID)
+{
+    int rc = heal::Run();
+    InterlockedExchange(&g_healResult, rc);
+    if (g_hwndMain) PostMessageW(g_hwndMain, WM_APP_HEALDONE, 0, 0);
+    return 0;
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CREATE:
+        g_hwndMain = hwnd;
         CreateChildControls(hwnd);
         SetTimer(hwnd, 1, 300, nullptr);
         return 0;
@@ -536,11 +840,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HWND b2 = GetDlgItem(hwnd, MYIDC_PIN);
         HWND b3 = GetDlgItem(hwnd, MYIDC_AUTO);
         HWND b4 = GetDlgItem(hwnd, MYIDC_HOTSPOT);
+        HWND b5 = GetDlgItem(hwnd, MYIDC_HEAL);
         int by = h - 84;
         MoveWindow(b1, 12, by, 120, 30, TRUE);
         MoveWindow(b2, 140, by, 130, 30, TRUE);
         MoveWindow(b3, 278, by, 130, 30, TRUE);
         MoveWindow(b4, 416, by, 110, 30, TRUE);
+        MoveWindow(b5, 534, by, 120, 30, TRUE);
         if (g_hStatus) MoveWindow(g_hStatus, 12, h - 42, w - 24, 32, TRUE);
         return 0;
     }
@@ -560,6 +866,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case MYIDC_HOTSPOT:
             ShellExecuteW(hwnd, L"open", L"ms-settings:network-mobilehotspot", nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
+        case MYIDC_HEAL: {
+            if (g_healRunning) { SetStatus(L"修复正在进行，请稍候…"); return 0; }
+            g_healRunning = true;
+            InterlockedExchange(&g_healResult, -1);
+            SetStatus(L"开始诊断…");
+            HANDLE th = CreateThread(nullptr, 0, HealThreadProc, nullptr, 0, nullptr);
+            if (th) CloseHandle(th);
+            else { g_healRunning = false; SetStatus(L"无法创建修复线程"); }
+            return 0;
+        }
         }
         return 0;
 
@@ -578,6 +894,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         if (wp == VK_F5) { ScanAndRefresh(hwnd); return 0; }
         break;
+
+    case WM_APP_STATUS: {
+        std::wstring s;
+        EnterCriticalSection(&g_statusLock);
+        s = g_pendingStatus;
+        LeaveCriticalSection(&g_statusLock);
+        if (!s.empty()) SetStatus(s);
+        return 0;
+    }
+
+    case WM_APP_HEALDONE: {
+        g_healRunning = false;
+        int rc = (int)InterlockedCompareExchange(&g_healResult, -1, -1);
+        if (rc == 0) {
+            SetStatus(L"已修复：热点可以正常启动");
+            PopulateList(false);
+            MessageBoxW(hwnd, L"热点已恢复正常，可以直接使用。", L"一键修复",
+                        MB_OK | MB_ICONINFORMATION);
+        } else if (rc == 2) {
+            SetStatus(L"上游在 DFS 信道，无法开 5GHz 热点");
+            MessageBoxW(hwnd,
+                L"当前上游在 DFS 信道，5 GHz 热点起不来。\n\n"
+                L"在上方列表里选一行「热点」列为「可用」的，点「切换到选中」后再点「一键修复」。",
+                L"一键修复", MB_OK | MB_ICONWARNING);
+        } else {
+            SetStatus(L"在线修复无效，需要重启系统");
+            if (MessageBoxW(hwnd,
+                    L"三档在线修复都无效，损坏状态在内核层，只能重启。\n\n"
+                    L"现在重启吗？重启 8 秒后开始，可用 shutdown /a 取消；\n"
+                    L"开机后会自动跑一次自检并弹结果。",
+                    L"一键修复", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                heal::RebootNow();
+                SetStatus(L"即将重启…");
+            }
+        }
+        return 0;
+    }
 
     case WM_DESTROY:
         WlanUninit();
@@ -707,8 +1060,30 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow)
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
 
+    InitializeCriticalSection(&g_statusLock);
+    g_statusLockReady = true;
+
     if (lpCmdLine && wcsstr(lpCmdLine, L"--selftest")) {
         RunSelfTest(L"selftest.txt");
+        return 0;
+    }
+
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--heal")) {
+        int rc = 0;
+        {
+            HANDLE th = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+                int r = heal::Run();
+                InterlockedExchange(&g_healResult, r);
+                return 0;
+            }, nullptr, 0, nullptr);
+            if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+        }
+        rc = (int)InterlockedCompareExchange(&g_healResult, -1, -1);
+        return rc;
+    }
+
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--verify")) {
+        heal::RunVerify();
         return 0;
     }
 
